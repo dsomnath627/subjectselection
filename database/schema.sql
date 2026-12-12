@@ -128,6 +128,103 @@ create policy "Public read active subjects"
   to anon, authenticated
   using (is_active = true);
 
+-- Supabase Auth RLS policies (for Email OTP verification directly via Supabase).
+drop policy if exists "Users read own allowed_teacher row" on public.allowed_teachers;
+create policy "Users read own allowed_teacher row"
+  on public.allowed_teachers for select
+  to authenticated
+  using (lower(email) = lower(coalesce(auth.jwt() ->> 'email', '')) and is_active = true);
+
+drop policy if exists "Users read own admin row" on public.admins;
+create policy "Users read own admin row"
+  on public.admins for select
+  to authenticated
+  using (lower(email) = lower(coalesce(auth.jwt() ->> 'email', '')) and is_active = true);
+
+drop policy if exists "Teachers read own submissions or admins read all" on public.teacher_submissions;
+create policy "Teachers read own submissions or admins read all"
+  on public.teacher_submissions for select
+  to authenticated
+  using (
+    lower(teacher_email) = lower(coalesce(auth.jwt() ->> 'email', ''))
+    or exists (
+      select 1 from public.admins a
+      where lower(a.email) = lower(coalesce(auth.jwt() ->> 'email', ''))
+        and a.is_active = true
+    )
+  );
+
+drop policy if exists "Teachers read own submission subjects or admins read all" on public.submission_subjects;
+create policy "Teachers read own submission subjects or admins read all"
+  on public.submission_subjects for select
+  to authenticated
+  using (
+    exists (
+      select 1 from public.teacher_submissions ts
+      where ts.id = submission_subjects.submission_id
+        and (
+          lower(ts.teacher_email) = lower(coalesce(auth.jwt() ->> 'email', ''))
+          or exists (
+            select 1 from public.admins a
+            where lower(a.email) = lower(coalesce(auth.jwt() ->> 'email', ''))
+              and a.is_active = true
+          )
+        )
+    )
+  );
+
+-- Authenticated RPC for teachers verified via Supabase Email OTP.
+create or replace function public.submit_my_selection(
+  p_designation text,
+  p_subject_ids uuid[]
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_email text := lower(coalesce(auth.jwt() ->> 'email', ''));
+  v_unique_ids uuid[];
+  v_valid_count integer;
+begin
+  if v_email = '' then
+    raise exception 'Authentication required.';
+  end if;
+
+  if not exists (
+    select 1 from public.allowed_teachers
+    where lower(email) = v_email and is_active = true
+  ) then
+    raise exception 'Your email is verified, but an administrator has not enabled your teacher access yet.';
+  end if;
+
+  if p_designation not in ('Assistant Professor', 'Technical Assistant') then
+    raise exception 'Choose a valid designation.';
+  end if;
+
+  select coalesce(array_agg(distinct x), '{}') into v_unique_ids
+  from unnest(coalesce(p_subject_ids, '{}')) as x;
+
+  if cardinality(v_unique_ids) < 1 or cardinality(v_unique_ids) > 50 then
+    raise exception 'Select at least one valid subject.';
+  end if;
+
+  select count(*) into v_valid_count
+  from public.subjects
+  where id = any(v_unique_ids) and is_active = true;
+
+  if v_valid_count <> cardinality(v_unique_ids) then
+    raise exception 'One or more selected subjects are invalid.';
+  end if;
+
+  return public.replace_teacher_submission(v_email, p_designation, v_unique_ids);
+end;
+$$;
+
+revoke all on function public.submit_my_selection(text, uuid[]) from public, anon;
+grant execute on function public.submit_my_selection(text, uuid[]) to authenticated;
+
 -- Atomic RPC for replacing a teacher's subject selection (called server-side with service_role).
 create or replace function public.replace_teacher_submission(
   p_teacher_email text,

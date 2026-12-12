@@ -1,18 +1,20 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { supabaseClient } from "./supabaseClient.js";
 import "./style.css";
 
-async function api(path, options = {}) {
-  const response = await fetch(`/api/${path}`, {
-    ...options,
-    headers: { "content-type": "application/json", ...(options.headers || {}) },
-    credentials: "include",
-  });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error || "Request failed");
-  return body;
-}
+const allowedDomains = (import.meta.env.VITE_ALLOWED_EMAIL_DOMAINS || "")
+  .split(",")
+  .map((d) => d.trim().toLowerCase())
+  .filter(Boolean);
+
+const normalizeEmail = (value) => String(value || "").trim().toLowerCase();
+
+const isDomainAllowed = (email) => {
+  if (allowedDomains.length === 0) return true;
+  const domain = email.split("@")[1] || "";
+  return allowedDomains.includes(domain);
+};
 
 const semesterLabel = (id) =>
   String(id) === "2" ? "2nd" : String(id) === "4" ? "4th" : String(id) === "6" ? "6th" : String(id);
@@ -33,37 +35,133 @@ function App() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const notifyError = (e) => {
-    setError(e.message);
+    setError(e?.message || "Something went wrong. Please try again.");
     setMessage("");
   };
   const loadSubjects = async () => {
-    try {
-      const d = await api("get-subjects");
-      return d.subjects || [];
-    } catch {
-      const { data, error: sbError } = await supabaseClient
-        .from("subjects")
-        .select(
-          "id,semester_id,subject_code,category,subject_name,subject_type,credits",
-        )
+    const { data, error: sbError } = await supabaseClient
+      .from("subjects")
+      .select(
+        "id,semester_id,subject_code,category,subject_name,subject_type,credits",
+      )
+      .eq("is_active", true)
+      .order("semester_id")
+      .order("subject_type")
+      .order("display_order");
+    if (sbError) throw new Error("Unable to load subjects from Supabase.");
+    return data || [];
+  };
+  const loadExistingSubmission = async (userEmail) => {
+    const { data } = await supabaseClient
+      .from("teacher_submissions")
+      .select("designation,submission_subjects(subject_id)")
+      .eq("teacher_email", userEmail)
+      .eq("status", "submitted")
+      .maybeSingle();
+    if (!data) return;
+    if (data.designation) setDesignation(data.designation);
+    const ids = (data.submission_subjects || [])
+      .map((row) => row.subject_id)
+      .filter(Boolean);
+    if (ids.length > 0) setSelected(ids);
+  };
+  const loadAdminSubmissions = async () => {
+    const { data, error: sbError } = await supabaseClient
+      .from("teacher_submissions")
+      .select(
+        "id,teacher_email,designation,submitted_at,updated_at,status,submission_subjects(subjects(id,semester_id,subject_code,subject_name,subject_type))",
+      )
+      .eq("status", "submitted")
+      .order("submitted_at", { ascending: false });
+    if (sbError) throw new Error("Unable to load administrator records.");
+    return data || [];
+  };
+  const resolveRoleAndLoad = async (userEmail) => {
+    const cleanEmail = normalizeEmail(userEmail);
+    const [{ data: adminRow }, { data: teacherRow }] = await Promise.all([
+      supabaseClient
+        .from("admins")
+        .select("email,is_active")
+        .ilike("email", cleanEmail)
         .eq("is_active", true)
-        .order("semester_id")
-        .order("subject_type")
-        .order("display_order");
-      if (sbError) throw new Error("Unable to load subjects.");
-      return data || [];
+        .maybeSingle(),
+      supabaseClient
+        .from("allowed_teachers")
+        .select("email,is_active")
+        .ilike("email", cleanEmail)
+        .eq("is_active", true)
+        .maybeSingle(),
+    ]);
+    const nextRole = adminRow?.is_active
+      ? "admin"
+      : teacherRow?.is_active
+        ? "teacher"
+        : null;
+    if (!nextRole) {
+      await supabaseClient.auth.signOut();
+      throw new Error(
+        "Your email is verified, but an administrator has not enabled your portal access yet.",
+      );
+    }
+    setEmail(cleanEmail);
+    setRole(nextRole);
+    if (nextRole === "admin") {
+      const submissions = await loadAdminSubmissions();
+      setRecords(submissions);
+      setStep("admin");
+    } else {
+      const list = await loadSubjects();
+      setSubjects(list);
+      await loadExistingSubmission(cleanEmail);
+      setStep("select");
     }
   };
+  useEffect(() => {
+    let active = true;
+    supabaseClient.auth.getSession().then(async ({ data }) => {
+      const sessionEmail = data?.session?.user?.email;
+      if (!active || !sessionEmail) return;
+      setBusy(true);
+      try {
+        await resolveRoleAndLoad(sessionEmail);
+      } catch (e) {
+        if (active) notifyError(e);
+      } finally {
+        if (active) setBusy(false);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   const sendOtp = async (e) => {
     e.preventDefault();
+    const cleanEmail = normalizeEmail(email);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      notifyError(new Error("Enter a valid organization email address."));
+      return;
+    }
+    if (!isDomainAllowed(cleanEmail)) {
+      notifyError(
+        new Error("This email domain is not authorized for the portal."),
+      );
+      return;
+    }
     setBusy(true);
     setError("");
     try {
-      const r = await api("send-otp", {
-        method: "POST",
-        body: JSON.stringify({ email }),
+      const { error: otpError } = await supabaseClient.auth.signInWithOtp({
+        email: cleanEmail,
+        options: {
+          shouldCreateUser: true,
+          emailRedirectTo: window.location.origin,
+        },
       });
-      setMessage(r.message);
+      if (otpError) throw otpError;
+      setEmail(cleanEmail);
+      setMessage(
+        "Verification code sent via Supabase Auth. Check your email inbox (and spam folder).",
+      );
       setStep("otp");
     } catch (e) {
       notifyError(e);
@@ -73,29 +171,40 @@ function App() {
   };
   const verify = async (e) => {
     e.preventDefault();
+    const cleanEmail = normalizeEmail(email);
+    const cleanOtp = otp.trim();
+    if (!/^\d{6,8}$/.test(cleanOtp)) {
+      notifyError(new Error("Enter the verification code sent to your email."));
+      return;
+    }
     setBusy(true);
     setError("");
     try {
-      const r = await api("verify-otp", {
-        method: "POST",
-        body: JSON.stringify({ email, otp }),
-      });
-      setRole(r.role);
-      setMessage(r.message);
-      if (r.role === "admin") {
-        const d = await api("admin-dashboard");
-        setRecords(d.submissions);
-        setStep("admin");
-      } else {
-        const list = await loadSubjects();
-        setSubjects(list);
-        setStep("select");
-      }
+      const { data, error: verifyError } =
+        await supabaseClient.auth.verifyOtp({
+          email: cleanEmail,
+          token: cleanOtp,
+          type: "email",
+        });
+      if (verifyError) throw verifyError;
+      const verifiedEmail = data?.user?.email || cleanEmail;
+      await resolveRoleAndLoad(verifiedEmail);
+      setMessage("Email verified successfully.");
     } catch (e) {
       notifyError(e);
     } finally {
       setBusy(false);
     }
+  };
+  const signOut = async () => {
+    await supabaseClient.auth.signOut();
+    setRole("");
+    setOtp("");
+    setSelected([]);
+    setRecords([]);
+    setMessage("");
+    setError("");
+    setStep("email");
   };
   const browseCatalog = async () => {
     setBusy(true);
@@ -156,11 +265,15 @@ function App() {
     setBusy(true);
     setError("");
     try {
-      const r = await api("submit-selection", {
-        method: "POST",
-        body: JSON.stringify({ designation, subjectIds: selected }),
-      });
-      setMessage(r.message);
+      const { error: rpcError } = await supabaseClient.rpc(
+        "submit_my_selection",
+        {
+          p_designation: designation,
+          p_subject_ids: selected,
+        },
+      );
+      if (rpcError) throw rpcError;
+      setMessage("Your subject selection has been submitted successfully.");
     } catch (e) {
       notifyError(e);
     } finally {
@@ -204,12 +317,12 @@ function App() {
       {step === "otp" && (
         <section className="panel narrow">
           <h2>Verify your email</h2>
-          <p>Enter the six-digit code sent to {email}.</p>
+          <p>Enter the one-time verification code sent to {email}.</p>
           <form onSubmit={verify}>
             <label>One-time password</label>
             <input
               inputMode="numeric"
-              maxLength="6"
+              maxLength="8"
               required
               value={otp}
               onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))}
@@ -373,13 +486,9 @@ function App() {
           <div className="actions">
             <button
               className="secondary"
-              onClick={() => {
-                setStep("email");
-                setError("");
-                setMessage("");
-              }}
+              onClick={signOut}
             >
-              {role === "teacher" ? "Change email" : "Back to sign in"}
+              {role === "teacher" ? "Sign out" : "Back to sign in"}
             </button>
             <button disabled={busy || selected.length === 0} onClick={submit}>
               {busy
@@ -393,8 +502,15 @@ function App() {
       )}
       {step === "admin" && (
         <section className="panel">
-          <h2>Administrator dashboard</h2>
-          <p>{records.length} teacher submission(s)</p>
+          <div className="row between">
+            <div>
+              <h2>Administrator dashboard</h2>
+              <p>{records.length} teacher submission(s)</p>
+            </div>
+            <button className="secondary small-btn" onClick={signOut}>
+              Sign out
+            </button>
+          </div>
           <div className="table-wrap">
             <table>
               <thead>
