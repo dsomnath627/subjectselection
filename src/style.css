@@ -84,6 +84,7 @@ label {
 }
 
 input[type=email],
+input[type=search],
 input[inputmode],
 select {
     width: 100%;
@@ -170,9 +171,27 @@ button:disabled {
     margin-top: 20px
 }
 
-.filters select {
+.filters-three {
+    grid-template-columns: 1fr 1fr 1.4fr
+}
+
+.filters select,
+.filters input {
     display: block;
     margin-top: 7px
+}
+
+.section-head {
+    margin: 22px 0 12px
+}
+
+.section-head h3 {
+    margin: 0
+}
+
+.small-btn {
+    padding: 7px 12px;
+    font-size: 12px
 }
 
 .subject-list {
@@ -187,7 +206,38 @@ button:disabled {
     gap: 12px;
     padding: 13px;
     border: 1px solid #e5eaf2;
-    border-radius: 11px
+    border-radius: 11px;
+    cursor: pointer
+}
+
+.subject.selected {
+    border-color: #93b4f5;
+    background: #f4f7ff
+}
+
+.selected-summary {
+    border: 1px solid #e3e9f2;
+    background: #f8fafd;
+    border-radius: 12px;
+    padding: 14px;
+    margin-bottom: 14px
+}
+
+.chip-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px
+}
+
+.chip {
+    background: #eaf0ff;
+    color: #1e3a8a;
+    border: 1px solid #c9d8fa;
+    border-radius: 999px;
+    padding: 6px 11px;
+    font-size: 12px;
+    font-weight: 600
 }
 
 .subject input {
@@ -268,7 +318,8 @@ footer {
         padding: 18px
     }
 
-    .filters {
+    .filters,
+    .filters-three {
         grid-template-columns: 1fr
     }
 

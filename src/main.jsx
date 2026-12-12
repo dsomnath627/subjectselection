@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { supabaseClient } from "./supabaseClient.js";
 import "./style.css";
 
 async function api(path, options = {}) {
@@ -12,6 +13,10 @@ async function api(path, options = {}) {
   if (!response.ok) throw new Error(body.error || "Request failed");
   return body;
 }
+
+const semesterLabel = (id) =>
+  String(id) === "2" ? "2nd" : String(id) === "4" ? "4th" : String(id) === "6" ? "6th" : String(id);
+
 function App() {
   const [email, setEmail] = useState("");
   const [otp, setOtp] = useState("");
@@ -20,8 +25,9 @@ function App() {
   const [designation, setDesignation] = useState("Assistant Professor");
   const [subjects, setSubjects] = useState([]);
   const [selected, setSelected] = useState([]);
-  const [semester, setSemester] = useState("2");
-  const [type, setType] = useState("Theory");
+  const [semester, setSemester] = useState("all");
+  const [type, setType] = useState("All");
+  const [search, setSearch] = useState("");
   const [records, setRecords] = useState([]);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -29,6 +35,24 @@ function App() {
   const notifyError = (e) => {
     setError(e.message);
     setMessage("");
+  };
+  const loadSubjects = async () => {
+    try {
+      const d = await api("get-subjects");
+      return d.subjects || [];
+    } catch {
+      const { data, error: sbError } = await supabaseClient
+        .from("subjects")
+        .select(
+          "id,semester_id,subject_code,category,subject_name,subject_type,credits",
+        )
+        .eq("is_active", true)
+        .order("semester_id")
+        .order("subject_type")
+        .order("display_order");
+      if (sbError) throw new Error("Unable to load subjects.");
+      return data || [];
+    }
   };
   const sendOtp = async (e) => {
     e.preventDefault();
@@ -63,8 +87,8 @@ function App() {
         setRecords(d.submissions);
         setStep("admin");
       } else {
-        const d = await api("get-subjects");
-        setSubjects(d.subjects);
+        const list = await loadSubjects();
+        setSubjects(list);
         setStep("select");
       }
     } catch (e) {
@@ -73,14 +97,62 @@ function App() {
       setBusy(false);
     }
   };
-  const visible = useMemo(
-    () =>
-      subjects.filter(
-        (s) => String(s.semester_id) === semester && s.subject_type === type,
-      ),
-    [subjects, semester, type],
+  const browseCatalog = async () => {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      const list = await loadSubjects();
+      setSubjects(list);
+      setRole("preview");
+      setStep("select");
+    } catch (e) {
+      notifyError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const visible = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return subjects.filter((s) => {
+      if (semester !== "all" && String(s.semester_id) !== semester) return false;
+      if (type !== "All" && s.subject_type !== type) return false;
+      if (!q) return true;
+      return [s.subject_name, s.subject_code, s.category, s.subject_type]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(q));
+    });
+  }, [subjects, semester, type, search]);
+  const selectedSubjects = useMemo(
+    () => subjects.filter((s) => selected.includes(s.id)),
+    [subjects, selected],
   );
+  const totalCredits = useMemo(
+    () =>
+      selectedSubjects.reduce(
+        (sum, s) => sum + (s.credits != null ? Number(s.credits) : 0),
+        0,
+      ),
+    [selectedSubjects],
+  );
+  const toggleSubject = (id, checked) =>
+    setSelected((old) =>
+      checked
+        ? old.includes(id)
+          ? old
+          : [...old, id]
+        : old.filter((x) => x !== id),
+    );
+  const selectVisible = () => {
+    const visibleIds = visible.map((s) => s.id);
+    setSelected((old) => [...new Set([...old, ...visibleIds])]);
+  };
   const submit = async () => {
+    if (role !== "teacher") {
+      setError("Please verify your teacher email before submitting.");
+      setStep("email");
+      return;
+    }
     setBusy(true);
     setError("");
     try {
@@ -124,6 +196,9 @@ function App() {
             />
             <button disabled={busy}>{busy ? "Sending…" : "Send OTP"}</button>
           </form>
+          <button className="link" disabled={busy} onClick={browseCatalog}>
+            Preview available subjects
+          </button>
         </section>
       )}
       {step === "otp" && (
@@ -154,9 +229,11 @@ function App() {
           <div className="row between">
             <div>
               <h2>Subject selection</h2>
-              <p>{email}</p>
+              <p>{email || "Preview mode — verify email to submit"}</p>
             </div>
-            <span className="pill">Teacher</span>
+            <span className="pill">
+              {role === "teacher" ? "Teacher" : "Preview"}
+            </span>
           </div>
           <label>Designation</label>
           <div className="choice">
@@ -177,13 +254,14 @@ function App() {
               Technical Assistant
             </label>
           </div>
-          <div className="filters">
+          <div className="filters filters-three">
             <div>
               <label>Semester</label>
               <select
                 value={semester}
                 onChange={(e) => setSemester(e.target.value)}
               >
+                <option value="all">All Semesters</option>
                 <option value="2">2nd Semester</option>
                 <option value="4">4th Semester</option>
                 <option value="6">6th Semester</option>
@@ -192,33 +270,56 @@ function App() {
             <div>
               <label>Subject type</label>
               <select value={type} onChange={(e) => setType(e.target.value)}>
-                <option>Theory</option>
-                <option>Practical</option>
+                <option value="All">All Types</option>
+                <option value="Theory">Theory</option>
+                <option value="Practical">Practical</option>
               </select>
             </div>
+            <div>
+              <label>Search</label>
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Name, code, or category"
+              />
+            </div>
           </div>
-          <h3>
-            {semester === "2" ? "2nd" : semester === "4" ? "4th" : "6th"}{" "}
-            Semester · {type}
-          </h3>
+          <div className="row between section-head">
+            <h3>
+              {semester === "all"
+                ? "All Semesters"
+                : `${semesterLabel(semester)} Semester`}{" "}
+              · {type === "All" ? "Theory & Practical" : type} ({visible.length}
+              )
+            </h3>
+            {visible.length > 0 && (
+              <button
+                type="button"
+                className="secondary small-btn"
+                onClick={selectVisible}
+              >
+                Select visible
+              </button>
+            )}
+          </div>
           <div className="subject-list">
             {visible.map((s) => (
-              <label className="subject" key={s.id}>
+              <label
+                className={`subject${selected.includes(s.id) ? " selected" : ""}`}
+                key={s.id}
+              >
                 <input
                   type="checkbox"
                   checked={selected.includes(s.id)}
-                  onChange={(e) =>
-                    setSelected((old) =>
-                      e.target.checked
-                        ? [...old, s.id]
-                        : old.filter((x) => x !== s.id),
-                    )
-                  }
+                  onChange={(e) => toggleSubject(s.id, e.target.checked)}
                 />
                 <span>
                   <b>{s.subject_name}</b>
                   <small>
                     {[
+                      `${semesterLabel(s.semester_id)} Sem`,
+                      s.subject_type,
                       s.subject_code,
                       s.category,
                       s.credits != null ? `${s.credits} credits` : null,
@@ -230,29 +331,62 @@ function App() {
               </label>
             ))}
             {visible.length === 0 && (
-              <p>No subjects available in this section.</p>
+              <p>No subjects match the current filters.</p>
             )}
           </div>
+          {selectedSubjects.length > 0 && (
+            <div className="selected-summary">
+              <div className="row between">
+                <strong>
+                  Selected ({selectedSubjects.length})
+                  {totalCredits > 0 ? ` · ${totalCredits} credits` : ""}
+                </strong>
+                <button
+                  type="button"
+                  className="secondary small-btn"
+                  onClick={() => setSelected([])}
+                >
+                  Clear all
+                </button>
+              </div>
+              <div className="chip-list">
+                {selectedSubjects.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className="chip"
+                    onClick={() => toggleSubject(s.id, false)}
+                    title="Remove subject"
+                  >
+                    {s.subject_name} ({semesterLabel(s.semester_id)} Sem) ×
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           <div className="row between">
             <span className="muted">
-              {selected.length} subjects selected across semesters
+              {selected.length} subject{selected.length === 1 ? "" : "s"}{" "}
+              selected across semesters
             </span>
-            <button className="secondary" onClick={() => setSelected([])}>
-              Clear
-            </button>
           </div>
           <div className="actions">
             <button
               className="secondary"
               onClick={() => {
-                setSemester("2");
-                setType("Theory");
+                setStep("email");
+                setError("");
+                setMessage("");
               }}
             >
-              Back
+              {role === "teacher" ? "Change email" : "Back to sign in"}
             </button>
             <button disabled={busy || selected.length === 0} onClick={submit}>
-              {busy ? "Submitting…" : "Submit selection"}
+              {busy
+                ? "Submitting…"
+                : role === "teacher"
+                  ? "Submit selection"
+                  : "Sign in to submit"}
             </button>
           </div>
         </section>

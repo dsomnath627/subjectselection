@@ -9,6 +9,14 @@ export const handler = async (event) => {
   const uniqueIds = [...new Set(subjectIds)];
   const { data: subjects, error: subjectError } = await supabase.from('subjects').select('id').in('id', uniqueIds).eq('is_active', true);
   if (subjectError || subjects.length !== uniqueIds.length) return json(400, { error: 'One or more selected subjects are invalid.' });
+  const { data: rpcId, error: rpcError } = await supabase.rpc('replace_teacher_submission', {
+    p_teacher_email: session.email,
+    p_designation: designation,
+    p_subject_ids: uniqueIds
+  });
+  if (!rpcError && rpcId) {
+    return json(200, { message: 'Your subject selection has been submitted successfully.', submissionId: rpcId });
+  }
   const { data: existing } = await supabase.from('teacher_submissions').select('id').eq('teacher_email', session.email).eq('status','submitted').maybeSingle();
   let submissionId = existing?.id;
   if (submissionId) {

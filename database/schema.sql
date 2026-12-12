@@ -104,8 +104,8 @@ create table if not exists public.submission_subjects (
 create index if not exists teacher_submissions_email_idx on public.teacher_submissions(teacher_email);
 create index if not exists submission_subjects_subject_idx on public.submission_subjects(subject_id);
 
--- All application data access is performed by Netlify Functions using the service-role key.
--- Do not expose the service-role key to the browser. Enable RLS and deny anonymous/authenticated direct access.
+-- All privileged application data access is performed by Netlify Functions using the service-role key.
+-- Do not expose the service-role key to the browser. Enable RLS on all tables.
 alter table public.allowed_email_domains enable row level security;
 alter table public.allowed_teachers enable row level security;
 alter table public.admins enable row level security;
@@ -114,3 +114,58 @@ alter table public.semesters enable row level security;
 alter table public.subjects enable row level security;
 alter table public.teacher_submissions enable row level security;
 alter table public.submission_subjects enable row level security;
+
+-- Read-only catalog access for the publishable/anon key (no teacher names or personal data).
+drop policy if exists "Public read semesters" on public.semesters;
+create policy "Public read semesters"
+  on public.semesters for select
+  to anon, authenticated
+  using (true);
+
+drop policy if exists "Public read active subjects" on public.subjects;
+create policy "Public read active subjects"
+  on public.subjects for select
+  to anon, authenticated
+  using (is_active = true);
+
+-- Atomic RPC for replacing a teacher's subject selection (called server-side with service_role).
+create or replace function public.replace_teacher_submission(
+  p_teacher_email text,
+  p_designation text,
+  p_subject_ids uuid[]
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_submission_id uuid;
+begin
+  select id into v_submission_id
+  from public.teacher_submissions
+  where teacher_email = p_teacher_email and status = 'submitted'
+  limit 1;
+
+  if v_submission_id is not null then
+    update public.teacher_submissions
+    set designation = p_designation, updated_at = now()
+    where id = v_submission_id;
+
+    delete from public.submission_subjects
+    where submission_id = v_submission_id;
+  else
+    insert into public.teacher_submissions (teacher_email, designation)
+    values (p_teacher_email, p_designation)
+    returning id into v_submission_id;
+  end if;
+
+  insert into public.submission_subjects (submission_id, subject_id)
+  select v_submission_id, unnest(p_subject_ids);
+
+  return v_submission_id;
+end;
+$$;
+
+revoke all on function public.replace_teacher_submission(text, text, uuid[]) from public, anon, authenticated;
+grant execute on function public.replace_teacher_submission(text, text, uuid[]) to service_role;
